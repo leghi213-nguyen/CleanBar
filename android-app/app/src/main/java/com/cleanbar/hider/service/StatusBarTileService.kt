@@ -27,6 +27,12 @@ class StatusBarTileService : TileService() {
         updateTileState()
     }
 
+    override fun onStopListening() {
+        super.onStopListening()
+        // Trung tâm điều khiển vừa đóng: ẩn lại thanh trạng thái nếu đang ở chế độ ẩn
+        KeepAliveService.requestReapply()
+    }
+
     override fun onClick() {
         super.onClick()
 

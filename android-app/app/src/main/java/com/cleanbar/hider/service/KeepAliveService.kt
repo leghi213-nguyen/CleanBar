@@ -34,6 +34,14 @@ class KeepAliveService : Service() {
         private const val CHANNEL_ID = "cleanbar_persistent"
         private const val NOTIFICATION_ID = 1001
 
+        @Volatile
+        private var instance: KeepAliveService? = null
+
+        /** Được ShadeWatcherService / Tile gọi khi thanh thông báo vừa đóng. */
+        fun requestReapply() {
+            instance?.reapplyIfHidden()
+        }
+
         fun start(context: Context) {
             val intent = Intent(context, KeepAliveService::class.java)
             try {
@@ -80,9 +88,18 @@ class KeepAliveService : Service() {
     override fun onCreate() {
         super.onCreate()
         AppLogger.i("KeepAliveService", "Service created, starting in foreground...")
+        instance = this
         startInForeground()
         registerScreenReceiver()
         startPeriodicWatcher()
+        // Bật bộ theo dõi đóng thanh thông báo (tự bật qua Shizuku)
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                ShadeWatcherService.ensureEnabled(this@KeepAliveService)
+            } catch (e: Throwable) {
+                AppLogger.e("KeepAliveService", "Enable shade watcher failed", e)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -96,6 +113,7 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         AppLogger.i("KeepAliveService", "Service destroyed")
+        instance = null
         reapplyJob?.cancel()
         unregisterScreenReceiver()
         serviceScope.cancel()
