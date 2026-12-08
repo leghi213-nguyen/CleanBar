@@ -21,12 +21,14 @@ import com.cleanbar.hider.shizuku.ShizukuManager
 import com.cleanbar.hider.util.AppLogger
 import com.cleanbar.hider.util.PreferencesHelper
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class KeepAliveService : Service() {
 
@@ -69,6 +71,8 @@ class KeepAliveService : Service() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
     private var reapplyJob: kotlinx.coroutines.Job? = null
+    private val reapplyRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var reapplyPending = false
     private var isReceiverRegistered = false
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -224,35 +228,42 @@ class KeepAliveService : Service() {
             return
         }
 
+        // Đang chạy dở thì chỉ đánh dấu "chạy lại sau", tuyệt đối không hủy giữa chừng
+        // (hủy giữa "đặt lại" và "ẩn" sẽ làm thanh trạng thái bị hiện mà không ẩn lại).
+        if (!reapplyRunning.compareAndSet(false, true)) {
+            reapplyPending = true
+            AppLogger.d("KeepAliveService", "Reapply already running, queued one more")
+            return
+        }
+
         AppLogger.i("KeepAliveService", "Triggering multi-pass reapply sequence...")
-        reapplyJob?.cancel()
         reapplyJob = serviceScope.launch(Dispatchers.IO) {
             try {
-                if (!PreferencesHelper.isTargetHidden(this@KeepAliveService)) return@launch
-                // Pass 1: Immediate reapply (0ms) - resets to none then applies flags
-                ImmersiveController.hideStatusBar(this@KeepAliveService)
-
-                // Pass 2: 350ms (Mid-keyguard unlock animation)
-                delay(350)
-                if (!PreferencesHelper.isTargetHidden(this@KeepAliveService)) return@launch
-                ImmersiveController.hideStatusBar(this@KeepAliveService)
-
-                // Pass 3: 750ms (Post-keyguard dismiss on Vivo OriginOS / Funtouch / HyperOS)
-                delay(400)
-                if (!PreferencesHelper.isTargetHidden(this@KeepAliveService)) return@launch
-                ImmersiveController.hideStatusBar(this@KeepAliveService)
-
-                // Pass 4: 1400ms (Final OEM transition cleanup for high refresh rate displays)
-                delay(650)
-                if (!PreferencesHelper.isTargetHidden(this@KeepAliveService)) return@launch
-                ImmersiveController.hideStatusBar(this@KeepAliveService)
-                AppLogger.d("KeepAliveService", "✓ Re-apply sequence finished")
+                do {
+                    reapplyPending = false
+                    runReapplyPasses()
+                } while (reapplyPending && PreferencesHelper.isTargetHidden(this@KeepAliveService))
             } catch (e: kotlinx.coroutines.CancellationException) {
-                // Expected when a new event supersedes the previous reapply pass
+                // Service đang bị hủy
             } catch (e: Throwable) {
                 AppLogger.e("KeepAliveService", "Reapply error", e)
+            } finally {
+                reapplyRunning.set(false)
             }
         }
+    }
+
+    private suspend fun runReapplyPasses() {
+        val delays = longArrayOf(0L, 350L, 400L, 650L)
+        for (d in delays) {
+            if (d > 0) delay(d)
+            if (!PreferencesHelper.isTargetHidden(this)) return
+            // Mỗi lần ẩn phải chạy trọn vẹn, không bị hủy giữa chừng
+            withContext(NonCancellable) {
+                ImmersiveController.hideStatusBar(this@KeepAliveService)
+            }
+        }
+        AppLogger.d("KeepAliveService", "✓ Re-apply sequence finished")
     }
 
     private fun startPeriodicWatcher() {

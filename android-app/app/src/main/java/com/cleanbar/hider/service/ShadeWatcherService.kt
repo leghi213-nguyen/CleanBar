@@ -6,23 +6,27 @@ import android.content.Context
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.cleanbar.hider.shizuku.ShizukuManager
 import com.cleanbar.hider.util.AppLogger
 import com.cleanbar.hider.util.PreferencesHelper
 
 /**
- * Phát hiện thanh thông báo / trung tâm điều khiển vừa đóng lại
+ * Phát hiện thanh thông báo / trung tâm điều khiển vừa đóng
  * rồi nhờ KeepAliveService ẩn lại thanh trạng thái.
- * Chỉ nhìn kích thước và package của cửa sổ, không đọc nội dung màn hình.
+ * Chỉ nhìn loại, kích thước và package của cửa sổ, không đọc nội dung màn hình.
  */
 class ShadeWatcherService : AccessibilityService() {
 
     companion object {
         private const val TAG = "ShadeWatcher"
         private const val SYSTEMUI_PACKAGE = "com.android.systemui"
-        private const val CHECK_DELAY_MS = 500L
-        private const val MAX_CHECKS = 20 // ~10 giây, tránh chờ vô hạn
+        private const val CHECK_DELAY_MS = 120L     // gom các sự kiện dồn dập
+        private const val POLL_MS = 250L            // hỏi lại khi bảng đang mở
+        private const val MAX_OPEN_MS = 12_000L     // quá lâu coi như nhận diện sai
+        private const val COOLDOWN_MS = 2_500L      // không tự kích hoạt bởi chính lệnh ẩn
 
         /** Tự bật service này qua Shizuku (không cần vào Cài đặt > Trợ năng). */
         suspend fun ensureEnabled(context: Context) {
@@ -49,9 +53,12 @@ class ShadeWatcherService : AccessibilityService() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val checkRunnable = Runnable { checkShade() }
-    private var shadeSeen = false
-    private var checkCount = 0
+    private val tick = Runnable { evaluate() }
+
+    private var wasOpen = false      // đã thấy bảng mở thật sự
+    private var touched = false      // SystemUI có động tĩnh (kéo nhanh có thể sót)
+    private var openSince = 0L
+    private var ignoreTouchUntil = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -62,16 +69,16 @@ class ShadeWatcherService : AccessibilityService() {
         event ?: return
         if (!PreferencesHelper.isTargetHidden(this)) return
 
-        val pkg = event.packageName?.toString()
+        val now = SystemClock.elapsedRealtime()
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            pkg == SYSTEMUI_PACKAGE
+            event.packageName?.toString() == SYSTEMUI_PACKAGE &&
+            now >= ignoreTouchUntil
         ) {
-            shadeSeen = true
+            touched = true
         }
-        if (!shadeSeen) return
 
-        handler.removeCallbacks(checkRunnable)
-        handler.postDelayed(checkRunnable, CHECK_DELAY_MS)
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, CHECK_DELAY_MS)
     }
 
     override fun onInterrupt() {
@@ -84,35 +91,61 @@ class ShadeWatcherService : AccessibilityService() {
     }
 
     private fun reset() {
-        shadeSeen = false
-        checkCount = 0
-        handler.removeCallbacks(checkRunnable)
+        wasOpen = false
+        touched = false
+        handler.removeCallbacks(tick)
     }
 
-    private fun checkShade() {
+    private fun evaluate() {
         if (!PreferencesHelper.isTargetHidden(this)) {
             reset()
             return
         }
-        val open = isShadeOpen()
-        checkCount++
-        if (open && checkCount < MAX_CHECKS) {
-            handler.postDelayed(checkRunnable, CHECK_DELAY_MS)
+        val now = SystemClock.elapsedRealtime()
+        val open = isPanelOpen()
+
+        if (open) {
+            if (!wasOpen) {
+                wasOpen = true
+                openSince = now
+                AppLogger.d(TAG, "Panel opened: ${windowSummary()}")
+            }
+            if (now - openSince > MAX_OPEN_MS) {
+                AppLogger.w(TAG, "Panel 'open' too long, forcing reapply")
+                fire()
+                return
+            }
+            handler.removeCallbacks(tick)
+            handler.postDelayed(tick, POLL_MS)
             return
         }
-        AppLogger.i(TAG, if (open) "Shade still 'open' after timeout, forcing reapply" else "Shade closed, reapplying hide")
-        reset()
+
+        if (wasOpen || touched) {
+            AppLogger.i(TAG, "Panel closed (wasOpen=$wasOpen, touched=$touched)")
+            fire()
+        }
+    }
+
+    private fun fire() {
+        wasOpen = false
+        touched = false
+        handler.removeCallbacks(tick)
+        ignoreTouchUntil = SystemClock.elapsedRealtime() + COOLDOWN_MS
         KeepAliveService.requestReapply()
     }
 
-    /** Có cửa sổ SystemUI cao hơn 30% màn hình = thanh thông báo / QS đang mở. */
-    private fun isShadeOpen(): Boolean {
+    /**
+     * Bảng thông báo / trung tâm điều khiển đang mở = có cửa sổ hệ thống
+     * (hoặc của SystemUI) cao hơn 30% màn hình.
+     */
+    private fun isPanelOpen(): Boolean {
         return try {
             val screenH = resources.displayMetrics.heightPixels
             val rect = Rect()
             for (w in windows) {
                 w.getBoundsInScreen(rect)
                 if (rect.height() < screenH * 0.3) continue
+                if (w.type == AccessibilityWindowInfo.TYPE_SYSTEM) return true
                 val root = w.root
                 val pkg = root?.packageName?.toString()
                 @Suppress("DEPRECATION")
@@ -121,8 +154,24 @@ class ShadeWatcherService : AccessibilityService() {
             }
             false
         } catch (e: Throwable) {
-            AppLogger.e(TAG, "isShadeOpen failed", e)
+            AppLogger.e(TAG, "isPanelOpen failed", e)
             false
+        }
+    }
+
+    private fun windowSummary(): String {
+        return try {
+            val rect = Rect()
+            windows.joinToString(" | ") { w ->
+                w.getBoundsInScreen(rect)
+                val root = w.root
+                val pkg = root?.packageName
+                @Suppress("DEPRECATION")
+                root?.recycle()
+                "t${w.type}:h${rect.height()}:$pkg"
+            }
+        } catch (e: Throwable) {
+            "n/a"
         }
     }
 }
