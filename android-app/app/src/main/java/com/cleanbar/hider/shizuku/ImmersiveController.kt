@@ -6,8 +6,12 @@ import com.cleanbar.hider.util.PreferencesHelper
 
 object ImmersiveController {
 
+    /** Đặt false nếu muốn giữ lại đồng hồ trên thanh trạng thái. */
+    private const val HIDE_CLOCK = true
+
     /**
-     * Completely hides all status bar elements in 1 click (system icons, clock, notification icons, policy).
+     * Ẩn cột sóng, pin, nhà mạng và các icon hệ thống.
+     * GIỮ LẠI icon thông báo của ứng dụng (chỉ mất khi bạn xóa thông báo).
      */
     suspend fun hideStatusBar(context: Context): Result<String> {
         if (!ShizukuManager.hasPermission()) {
@@ -22,8 +26,9 @@ object ImmersiveController {
         // Step 2: Reset to 'none' first so SystemUI invalidates cached bitmask (critical for OriginOS/Vivo/HyperOS)
         ShizukuManager.executeCommand("cmd statusbar send-disable-flag none")
 
-        // Step 3: Full Hide - Disable all system icons, clock, and notification icons
-        ShizukuManager.executeCommand("cmd statusbar send-disable-flag system-icons clock notification-icons")
+        // Step 3: Ẩn icon hệ thống (+ đồng hồ), KHÔNG đụng tới notification-icons
+        val flags = if (HIDE_CLOCK) "system-icons clock" else "system-icons"
+        ShizukuManager.executeCommand("cmd statusbar send-disable-flag $flags")
         ShizukuManager.executeCommand("settings put global policy_control immersive.status=*")
         
         val allSlots = "battery,clock,time,wifi,mobile,phone_signal,data_connection,vpn,airplane,hotspot,alarm_clock,volume,headset,wireless_headset,bluetooth_handsfree_battery,bluetooth,location,gps,zen,cast,nfc,micphone,call_record,privacy_mode,sync_failing,sync_active,camera,mute,managed_profile"
